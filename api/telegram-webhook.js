@@ -23,6 +23,38 @@ const OPENING_QUESTION = {
 const IELTS_BY_CEFR = { A1: '2.0–3.0', A2: '3.5–4.0', B1: '4.5–5.5', B2: '6.0–6.5', C1: '7.0–8.0', C2: '8.5–9.0' };
 const LEVEL_AR = { A1: 'مبتدئ', A2: 'مبتدئ متقدم', B1: 'متوسط', B2: 'متوسط متقدم', C1: 'متقدم', C2: 'محترف' };
 
+// ---------- Rate limiting (per Telegram chat_id) ----------
+// يعيد استخدام نفس دالة check_and_increment_rate_limit المستخدمة بـ lib/rateLimit.js
+// (مصممة أصلًا لـ IP)، بس نمرر لها مفتاح خاص بكل محادثة تيليجرام بدل الـIP،
+// عشان نمنع إغراق البوت برسائل متتالية تستنزف مفتاح Gemini.
+const TG_RATE_MAX_REQUESTS = 15;
+const TG_RATE_WINDOW_SECONDS = 60;
+
+async function checkTelegramRateLimit(chatId) {
+  if (!SUPABASE_URL || !SERVICE_ROLE_KEY) return true; // fail-open لو env ناقصة
+
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/check_and_increment_rate_limit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SERVICE_ROLE_KEY}`
+      },
+      body: JSON.stringify({
+        p_client_ip: `tg:${chatId}`,
+        p_max_requests: TG_RATE_MAX_REQUESTS,
+        p_window_seconds: TG_RATE_WINDOW_SECONDS
+      })
+    });
+    if (!resp.ok) return true; // fail-open لو صار خطأ من جهة Supabase
+    const allowed = await resp.json();
+    return allowed === true;
+  } catch (e) {
+    return true; // fail-open لو صار خطأ شبكة
+  }
+}
+
 // ---------- Supabase REST (service role) ----------
 async function sbGet(chatId) {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_sessions?chat_id=eq.${chatId}&select=*`, {
@@ -220,6 +252,12 @@ module.exports = async (req, res) => {
     const message = req.body?.message;
     if (!message) return res.status(200).end();
     const chatId = message.chat.id;
+
+    const allowed = await checkTelegramRateLimit(chatId);
+    if (!allowed) {
+      await tgSend(chatId, '⏳ رسايل كثيرة بوقت قصير، خذ نفس وجرب بعد شوي.');
+      return res.status(200).end();
+    }
 
     if (message.text === '/start') {
       const session = freshSession(chatId, message.from);
