@@ -2237,6 +2237,16 @@ async function loadLastSessionTopics(){
 
 // Create a DB-backed session row when the test actually starts (logged-in
 // users only — guests keep working exactly as before via localStorage).
+// يجيب توكن الدخول الحالي (لو المستخدم مسجل دخول) عشان نرسله لـ/api/turn
+// و/api/analyze بهيدر Authorization — السيرفر يتحقق منه هو بنفسه، ما نرسل
+// أي هوية "مُدّعاة" بالـbody.
+async function getAccessToken(){
+  try{
+    const { data:{ session } } = await supabaseClient.auth.getSession();
+    return session ? session.access_token : null;
+  }catch(e){ return null; }
+}
+
 async function createSessionRecord(){
   state.currentSessionId = null;
   if(!state.user) return;
@@ -2250,19 +2260,11 @@ async function createSessionRecord(){
   }catch(e){ /* non-critical — session just won't be trackable in history */ }
 }
 
-// Persist each turn as it's answered (best-effort, never blocks the flow).
-async function saveTurnRecord(turnIndex, q, answer, turnCefrEstimate){
-  if(!state.user || !state.currentSessionId) return;
-  try{
-    await supabaseClient.from('turns').insert({
-      session_id: state.currentSessionId,
-      turn_index: turnIndex,
-      question_en: q.en, question_ar: q.ar,
-      topic_category: q.topicCategory || null,
-      answer, turn_cefr_estimate: turnCefrEstimate || null
-    });
-  }catch(e){}
-}
+// ملاحظة: إدراج كل دور (turn) بقاعدة البيانات صار يسويه السيرفر نفسه الحين
+// (api/turn.js) وقت ما يحسب turnCefrEstimate فعليًا — مو الفرونت إند. كان
+// فيه دالة هنا تسوي الإدراج من المتصفح مباشرة، وهذا كان يفتح باب التلاعب
+// بالنتيجة (أي حد يقدر يرسل أي قيمة بدل القيمة الحقيقية). الفرونت إند الحين
+// بس يعرض النتيجة اللي يرجعها السيرفر، ولا يكتب شي لجدول turns مباشرة.
 
 // Mark the session completed + drop a progress snapshot for the dashboard.
 async function completeSessionRecord(finalLevel){
@@ -2589,7 +2591,6 @@ function advance(answer){
   state.history.push({
     question:q.en, question_ar:q.ar, type:q.type||'talk', topicCategory:q.topicCategory||'intro_daily_life', answer
   });
-  saveTurnRecord(state.turnIndex, q, answer, (state.turnLevels||[])[state.turnLevels.length-1]);
   window.speechSynthesis && window.speechSynthesis.cancel();
   stopRecordingInternal();
 
@@ -2643,16 +2644,21 @@ async function fetchNextTurn(){
     // turns of THIS session — later turns already vary naturally within-session.
     const avoidTopics = (turnNumber <= CALIBRATION_TURNS) ? state.lastSessionTopics : [];
 
+    const accessToken = state.user ? await getAccessToken() : null;
+    const turnHeaders = {'Content-Type':'application/json'};
+    if(accessToken) turnHeaders['Authorization'] = `Bearer ${accessToken}`;
+
     const resp = await fetch('/api/turn', {
       method:'POST',
-      headers:{'Content-Type':'application/json'},
+      headers: turnHeaders,
       body: JSON.stringify({
         history: state.history,
         currentLevelIndex: state.currentLevelIndex,
         turnNumber: turnNumber,
         maxTurns: state.maxTurns,
         isCalibration: isCalibration,
-        avoidTopics: avoidTopics
+        avoidTopics: avoidTopics,
+        sessionId: state.currentSessionId || null
       })
     });
     const parsed = await resp.json();
@@ -2694,10 +2700,18 @@ async function fetchNextTurn(){
 
 async function runFinalAnalysis(){
   try{
+    const accessToken = state.user ? await getAccessToken() : null;
+    const analyzeHeaders = {'Content-Type':'application/json'};
+    if(accessToken) analyzeHeaders['Authorization'] = `Bearer ${accessToken}`;
+
     const resp = await fetch('/api/analyze', {
       method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ history: state.history, turnLevels: state.turnLevels })
+      headers: analyzeHeaders,
+      body: JSON.stringify({
+        history: state.history,
+        turnLevels: state.turnLevels, // يُستخدم بس لو ضيف (بدون جلسة موثّقة) — راجع api/analyze.js
+        sessionId: state.currentSessionId || null
+      })
     });
     const parsed = await resp.json();
     if(!resp.ok){
@@ -2707,8 +2721,16 @@ async function runFinalAnalysis(){
     state.result = parsed;
     state.viewingHistoricalReport = false;
     goTo('results');
-    saveReportToSupabase(parsed); // fire-and-forget — never blocks the results screen
-    completeSessionRecord(parsed.level);
+    // لو السيرفر رجع reportId، معناه سجّل التقرير وحالة الجلسة بنفسه فعلاً
+    // (جلسة موثّقة لمستخدم مسجل دخول) — ما نكرر الإدراج من المتصفح. غير
+    // كذا (ضيف، أو تعذّر الحفظ بالسيرفر)، نرجع لنفس سلوك اليوم كـfallback.
+    if(parsed.reportId){
+      state.result.reportId = parsed.reportId;
+      syncUrl(true);
+    } else {
+      saveReportToSupabase(parsed); // fire-and-forget — never blocks the results screen
+      completeSessionRecord(parsed.level);
+    }
   }catch(err){
     saveSession(); // preserve progress on network failure
     state.errorMsg = (err && err.message) ? err.message : 'خطأ غير معروف';
