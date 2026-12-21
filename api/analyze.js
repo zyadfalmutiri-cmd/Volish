@@ -5,8 +5,93 @@
 
 const { checkRateLimit } = require('../lib/rateLimit');
 const { callGeminiWithRetry, parseGeminiJson } = require('../lib/geminiCall');
+const { getAuthenticatedUserId, verifySessionOwnership } = require('../lib/supabaseAuth');
 
 const LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+// يجيب كل turn_cefr_estimate المسجلة فعليًا بقاعدة البيانات لهذي الجلسة —
+// هذي القيم كتبها السيرفر نفسه بـapi/turn.js وقت كل دور، فهي المصدر
+// الموثوق الوحيد للتصنيف النهائي. لا نثق بمصفوفة turnLevels اللي يرسلها
+// المتصفح بالـbody إطلاقًا لو فيه جلسة متحقق منها.
+async function fetchServerRecordedLevels(sessionId) {
+  try {
+    const resp = await fetch(
+      `${SUPABASE_URL}/rest/v1/turns?session_id=eq.${encodeURIComponent(sessionId)}&select=turn_index,turn_cefr_estimate&order=turn_index.asc`,
+      { headers: { apikey: SERVICE_ROLE_KEY, Authorization: `Bearer ${SERVICE_ROLE_KEY}` } }
+    );
+    if (!resp.ok) return null;
+    const rows = await resp.json();
+    if (!Array.isArray(rows)) return null;
+    return rows.map(r => r.turn_cefr_estimate).filter(Boolean);
+  } catch (e) {
+    console.error('analyze.js: failed to fetch server-recorded levels', e);
+    return null;
+  }
+}
+
+// يسجّل التقرير النهائي + حالة الجلسة المكتملة + لقطة التقدّم، كلها من
+// السيرفر مباشرة (Service Role) — بدل ما يسويها الفرونت إند بنفسه بعد
+// استلام الرد (كان ممكن يتلاعب بالقيمة المحفوظة فعليًا قبل الإدراج).
+// Best-effort: فشل الحفظ هنا ما يطيح الرد على المستخدم، بس التقرير وقتها
+// ما ينحفظ بسجله (يقدر يحاول /analyze مرة ثانية).
+async function persistReportServerSide({ userId, sessionId, finalLevel, parsed, history }) {
+  try {
+    const topics = Array.from(new Set((history || []).map(h => h.topicCategory).filter(Boolean)));
+    const insertResp = await fetch(`${SUPABASE_URL}/rest/v1/reports`, {
+      method: 'POST',
+      headers: {
+        apikey: SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'return=representation'
+      },
+      body: JSON.stringify({
+        user_id: userId,
+        session_id: sessionId,
+        cefr_level: finalLevel,
+        range_level: parsed.rangeLevel || null,
+        ielts_estimate: parsed.ieltsEstimate || null,
+        category_scores: parsed.categoryScores || null,
+        strengths: parsed.strengths_ar || null,
+        weaknesses: parsed.weaknesses_ar || null,
+        corrections: parsed.corrections || null,
+        summary: parsed.summary_ar || null,
+        recommendation: parsed.recommendation_ar || null,
+        topic_categories: topics
+      })
+    });
+    const rows = await insertResp.json().catch(() => null);
+    const reportId = (Array.isArray(rows) && rows[0] && rows[0].id) || null;
+
+    await fetch(`${SUPABASE_URL}/rest/v1/sessions?id=eq.${encodeURIComponent(sessionId)}`, {
+      method: 'PATCH',
+      headers: {
+        apikey: SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ status: 'completed', completed_at: new Date().toISOString() })
+    });
+
+    await fetch(`${SUPABASE_URL}/rest/v1/progress_snapshots`, {
+      method: 'POST',
+      headers: {
+        apikey: SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ user_id: userId, session_id: sessionId, cefr_level: finalLevel })
+    });
+
+    return reportId;
+  } catch (e) {
+    console.error('analyze.js: failed to persist report server-side', e);
+    return null;
+  }
+}
 
 // تحقق سطحي من شكل رد الذكاء الاصطناعي بعد نجاح JSON.parse — عشان لو رجّع
 // JSON صحيح تقنيًا لكن ناقص حقل متوقّع، نرجّع خطأ عربي واضح للفرونت إند
@@ -66,7 +151,7 @@ module.exports = async (req, res) => {
   const LEVEL_AR = { A1: 'مبتدئ', A2: 'مبتدئ متقدم', B1: 'متوسط', B2: 'متوسط متقدم', C1: 'متقدم', C2: 'محترف' };
 
   try {
-    const { history, turnLevels } = req.body || {};
+    const { history, turnLevels, sessionId } = req.body || {};
     if (!Array.isArray(history) || history.length === 0) {
       res.status(400).json({ error: 'Missing "history" array in request body.' });
       return;
@@ -81,15 +166,39 @@ module.exports = async (req, res) => {
       return;
     }
 
+    // ---- تحقق هوية المستخدم + ملكية الجلسة (لو موجودة) — نفس منطق
+    // api/turn.js بالضبط. لو نجح التحقق، نتجاهل turnLevels القادمة من
+    // المتصفح كليًا ونجيب القيم الحقيقية من قاعدة البيانات (سجّلها السيرفر
+    // نفسه بـapi/turn.js لكل دور). هذا يقفل ثغرة التلاعب بالنتيجة النهائية
+    // اللي كانت موثقة سابقًا بهذا الملف.
+    let verifiedUserId = null;
+    let verifiedSessionId = null;
+    if (sessionId) {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'جلسة الدخول غير صالحة أو منتهية.' });
+        return;
+      }
+      const owns = await verifySessionOwnership(sessionId, userId);
+      if (!owns) {
+        res.status(403).json({ error: 'لا تملك صلاحية الوصول لهذه الجلسة.' });
+        return;
+      }
+      verifiedUserId = userId;
+      verifiedSessionId = sessionId;
+    }
+
     // ---- Deterministic CEFR calculation: median of the last up-to-5 per-turn
     // levels (never an average), so a single stray answer can't skew the result.
-    //
-    // ⚠️ ملاحظة معروفة (غير مصلَحة بعد — راجع "يحتاج تحقق" بتقرير المخاطر):
-    // turnLevels يوصل هنا من req.body مباشرة بدون تحقق من جلسة محفوظة
-    // بالسيرفر. إصلاحها الكامل يحتاج تصميم جلسة (session) بـSupabase تخزن
-    // turnCefrEstimate من كل سؤال وقت صيره فعليًا بـapi/turn.js، وهذا
-    // يحتاج قرار تصميم (schema + auth) قبل ما يُطبَّق.
-    const validLevels = (turnLevels || []).filter(l => LEVELS.includes(l));
+    let levelsSource = turnLevels; // guests (no verified session): كما كان تمامًا
+    if (verifiedSessionId) {
+      const serverLevels = await fetchServerRecordedLevels(verifiedSessionId);
+      // لو فشل الجلب لسبب تقني (مو تلاعب)، نرجع مصفوفة فاضية بدل ما نثق
+      // بمصفوفة المتصفح لجلسة كان المفروض تكون موثّقة — أأمن نتيجة "غير
+      // مؤكدة" (rangeLevel) من نتيجة قابلة للتزوير.
+      levelsSource = serverLevels || [];
+    }
+    const validLevels = (levelsSource || []).filter(l => LEVELS.includes(l));
     const usedLevels = validLevels.slice(-5);
     const indices = usedLevels.map(l => LEVELS.indexOf(l)).sort((a, b) => a - b);
 
@@ -194,6 +303,17 @@ Limit "corrections" to at most 3 items. Keep every string concise.`;
     parsed.ieltsEstimate = IELTS_BY_CEFR[finalLevel];
     parsed.rangeLevel = rangeLevel;
     parsed.lowConfidence = lowConfidence;
+
+    if (verifiedSessionId) {
+      const reportId = await persistReportServerSide({
+        userId: verifiedUserId,
+        sessionId: verifiedSessionId,
+        finalLevel,
+        parsed,
+        history
+      });
+      if (reportId) parsed.reportId = reportId;
+    }
 
     res.status(200).json(parsed);
   } catch (err) {
