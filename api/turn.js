@@ -5,9 +5,45 @@
 
 const { checkRateLimit } = require('../lib/rateLimit');
 const { callGeminiWithRetry, parseGeminiJson } = require('../lib/geminiCall');
+const { getAuthenticatedUserId, verifySessionOwnership } = require('../lib/supabaseAuth');
 
 const LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
 const DIRECTIONS = ['harder', 'same', 'easier'];
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+// يسجّل نتيجة هذا الدور (turn) بجدول turns مباشرة من السيرفر (Service Role)
+// — هذا هو المصدر الوحيد الموثوق لـturn_cefr_estimate الآن. الفرونت إند
+// كان يسوي هذا الإدراج بنفسه (saveTurnRecord بـindex.html)، وهذا يفتح باب
+// التلاعب لأن المتصفح يقدر يرسل أي قيمة. بعد هذا التعديل، الفرونت إند ما
+// يعدل عدّل على هذا الحقل إطلاقًا — فقط السيرفر يكتبه.
+async function recordTurnServerSide(sessionId, turnIndex, lastTurn, turnCefrEstimate) {
+  if (!SUPABASE_URL || !SERVICE_ROLE_KEY) return;
+  try {
+    await fetch(`${SUPABASE_URL}/rest/v1/turns`, {
+      method: 'POST',
+      headers: {
+        apikey: SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        session_id: sessionId,
+        turn_index: turnIndex,
+        question_en: lastTurn.question || null,
+        question_ar: lastTurn.question_ar || null,
+        topic_category: lastTurn.topicCategory || null,
+        answer: lastTurn.answer || null,
+        turn_cefr_estimate: turnCefrEstimate
+      })
+    });
+  } catch (e) {
+    console.error('turn.js: failed to record turn server-side', e);
+    // best-effort — ما نطيح الطلب كامل لو فشل التسجيل، بس النتيجة يومها ما
+    // تنحسب من قاعدة البيانات وقت analyze (يرجع guest-like لهذي الجلسة)
+  }
+}
 
 // تحقق سطحي من شكل رد الذكاء الاصطناعي بعد نجاح JSON.parse — عشان لو رجّع
 // JSON صحيح تقنيًا لكن ناقص حقل متوقّع، نرجّع خطأ عربي واضح للفرونت إند
@@ -62,7 +98,7 @@ module.exports = async (req, res) => {
   const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
 
   try {
-    const { history, currentLevelIndex, turnNumber, maxTurns, isCalibration, avoidTopics } = req.body || {};
+    const { history, currentLevelIndex, turnNumber, maxTurns, isCalibration, avoidTopics, sessionId } = req.body || {};
     if (!Array.isArray(history) || history.length === 0) {
       res.status(400).json({ error: 'Missing "history" array in request body.' });
       return;
@@ -75,6 +111,26 @@ module.exports = async (req, res) => {
     if (rawSize > 30000) {
       res.status(413).json({ error: 'حجم البيانات المرسلة كبير جدًا.' });
       return;
+    }
+
+    // ---- تحقق هوية المستخدم المسجل دخول + ملكية الجلسة (لو موجودة) ----
+    // لو ما فيه توكن دخول أو ما فيه sessionId أصلاً، نعامل الطلب كضيف
+    // (نفس سلوك اليوم بالضبط — بدون أي تسجيل بقاعدة البيانات). لو فيه
+    // sessionId لكن فشل التحقق من ملكيته، نرفض الطلب صراحة بدل ما نكمل
+    // بصمت — محاولة واضحة لانتحال جلسة شخص ثاني.
+    let verifiedSessionId = null;
+    if (sessionId) {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        res.status(401).json({ error: 'جلسة الدخول غير صالحة أو منتهية.' });
+        return;
+      }
+      const owns = await verifySessionOwnership(sessionId, userId);
+      if (!owns) {
+        res.status(403).json({ error: 'لا تملك صلاحية الوصول لهذه الجلسة.' });
+        return;
+      }
+      verifiedSessionId = sessionId;
     }
 
     const approxLevel = LEVELS[Math.max(0, Math.min(5, currentLevelIndex ?? 2))];
@@ -175,6 +231,11 @@ Respond with ONLY valid JSON (no markdown fences, no preamble, no explanation ou
       });
       res.status(502).json({ error: 'صار خطأ بمعالجة رد نظام الذكاء الاصطناعي. حاول مرة ثانية.' });
       return;
+    }
+
+    if (verifiedSessionId) {
+      const lastTurn = history[history.length - 1] || {};
+      await recordTurnServerSide(verifiedSessionId, turnNumber, lastTurn, parsed.turnCefrEstimate);
     }
 
     res.status(200).json(parsed);
