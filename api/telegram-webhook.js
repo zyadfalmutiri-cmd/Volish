@@ -229,6 +229,10 @@ function shareMarkup(chatId, level, askFeedback) {
 // ---------- تحدي اليوم ----------
 async function sendDaily(chatId) {
   const day = riyadhDay();
+  const days = await sbDailyDays(chatId);
+  if (days.includes(day)) {
+    return tgSend(chatId, `✅ جاوبت تحدي اليوم.\n🔥 أيامك المتتالية: ${countStreak(days)}\nارجع بكرة لسؤال جديد.`);
+  }
   const { q, options } = questionFor(day);
   await tgSend(chatId, `🔥 تحدي اليوم\n\n${q}`, {
     inline_keyboard: options.map((o, i) => [{ text: o, callback_data: `dq:${day}:${i}` }])
