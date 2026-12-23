@@ -5,6 +5,7 @@ const LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
 const MAX_TURNS = 9;
 const VOICE_BUCKET = 'telegram-voices';
 const WEBSITE_URL = 'https://volish.vercel.app';
+const BOT_URL = 'https://t.me/Volishbot';
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -22,6 +23,10 @@ const OPENING_QUESTION = {
 
 const IELTS_BY_CEFR = { A1: '2.0–3.0', A2: '3.5–4.0', B1: '4.5–5.5', B2: '6.0–6.5', C1: '7.0–8.0', C2: '8.5–9.0' };
 const LEVEL_AR = { A1: 'مبتدئ', A2: 'مبتدئ متقدم', B1: 'متوسط', B2: 'متوسط متقدم', C1: 'متقدم', C2: 'محترف' };
+
+const PRIVACY_NOTE = '🔒 للعلم: إجاباتك ورسايلك الصوتية تنحفظ عندنا، فلا ترسل معلومات حساسة.';
+const HELP_TEXT = `اختبار من ${MAX_TURNS} أسئلة يقيّم إنجليزيتك. جاوب بنص أو رسالة صوتية.\n\n/start اختبار جديد\n/myresult آخر نتيجة\n/invite رابط دعوتك\n/help المساعدة\n\n${PRIVACY_NOTE}`;
+const ERROR_TEXT = '⚠️ صار خلل من عندنا. أرسل رسالتك مرة ثانية بعد شوي.';
 
 // ---------- Rate limiting (per Telegram chat_id) ----------
 // يعيد استخدام نفس دالة check_and_increment_rate_limit المستخدمة بـ lib/rateLimit.js
@@ -56,36 +61,59 @@ async function checkTelegramRateLimit(chatId) {
 }
 
 // ---------- Supabase REST (service role) ----------
+const sbHeaders = (extra) => ({ apikey: SERVICE_ROLE_KEY, Authorization: `Bearer ${SERVICE_ROLE_KEY}`, ...extra });
+
 async function sbGet(chatId) {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_sessions?chat_id=eq.${chatId}&select=*`, {
-    headers: { apikey: SERVICE_ROLE_KEY, Authorization: `Bearer ${SERVICE_ROLE_KEY}` }
+    headers: sbHeaders()
   });
   const rows = await res.json();
   return rows[0] || null;
 }
 
 async function sbUpsert(session) {
-  await fetch(`${SUPABASE_URL}/rest/v1/telegram_sessions`, {
+  // last_report ينكتب لحاله في sbSaveReport
+  const { last_report, ...row } = session;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_sessions`, {
     method: 'POST',
-    headers: {
-      apikey: SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
-      'Content-Type': 'application/json',
-      Prefer: 'resolution=merge-duplicates'
-    },
-    body: JSON.stringify({ ...session, updated_at: new Date().toISOString() })
+    headers: sbHeaders({ 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates' }),
+    body: JSON.stringify({ ...row, updated_at: new Date().toISOString() })
   });
+  if (!res.ok) console.error('sbUpsert failed', res.status);
+}
+
+// الإضافات التالية معزولة: لو الـmigration ما تطبق، تفشل بدون ما توقف الاختبار
+async function sbSaveReport(chatId, report) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_sessions?chat_id=eq.${chatId}`, {
+    method: 'PATCH',
+    headers: sbHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ last_report: report })
+  });
+  if (!res.ok) console.error('sbSaveReport failed', res.status);
+}
+
+async function sbAddReferral(referrerId, referredId) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_referrals`, {
+    method: 'POST',
+    headers: sbHeaders({ 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates' }),
+    body: JSON.stringify({ referrer_chat_id: referrerId, referred_chat_id: referredId })
+  });
+  if (!res.ok) console.error('sbAddReferral failed', res.status);
+}
+
+async function sbCountReferrals(chatId) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_referrals?referrer_chat_id=eq.${chatId}&select=referred_chat_id`, {
+    headers: sbHeaders()
+  });
+  if (!res.ok) return null;
+  return (await res.json()).length;
 }
 
 async function sbUploadVoice(chatId, messageId, buffer) {
   const path = `${chatId}/${messageId}.ogg`;
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${VOICE_BUCKET}/${path}`, {
     method: 'POST',
-    headers: {
-      apikey: SERVICE_ROLE_KEY,
-      Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
-      'Content-Type': 'audio/ogg'
-    },
+    headers: sbHeaders({ 'Content-Type': 'audio/ogg' }),
     body: buffer
   });
   return res.ok ? path : null;
@@ -108,6 +136,20 @@ async function tgGetFileUrl(fileId) {
   return `https://api.telegram.org/file/bot${BOT_TOKEN}/${data.result.file_path}`;
 }
 
+// ---------- المشاركة ----------
+function shareMarkup(chatId, level) {
+  const link = `${BOT_URL}?start=ref_${chatId}`;
+  const text = level
+    ? `طلع مستواي بالإنجليزي ${level} 🎯 تقدر تغلبني؟`
+    : 'قيّم مستواك بالإنجليزي بهذا البوت 🎯';
+  return {
+    inline_keyboard: [
+      [{ text: '🌐 زور الموقع', url: WEBSITE_URL }],
+      [{ text: '🔄 تحدَّ صديقك', url: `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}` }]
+    ]
+  };
+}
+
 // ---------- تحويل الصوت لنص عبر Gemini ----------
 async function transcribeVoice(base64Audio) {
   const geminiRes = await fetch(
@@ -126,6 +168,7 @@ async function transcribeVoice(base64Audio) {
       })
     }
   );
+  if (!geminiRes.ok) throw new Error('Gemini transcribe call failed');
   const data = await geminiRes.json();
   const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   return text.trim();
@@ -241,6 +284,32 @@ function freshSession(chatId, from) {
   };
 }
 
+async function startSession(chatId, from) {
+  await sbUpsert(freshSession(chatId, from));
+  await tgSend(chatId, `السؤال 1 من ${MAX_TURNS}\n${OPENING_QUESTION.ar}\n\n${OPENING_QUESTION.en}\n\n${PRIVACY_NOTE}`);
+}
+
+async function handleCommand(command, payload, chatId, from) {
+  if (command === 'start') {
+    const ref = /^ref_(\d+)$/.exec(payload || '');
+    // الدعوة تنحسب للمستخدم الجديد فقط
+    if (ref && Number(ref[1]) !== chatId && !(await sbGet(chatId))) {
+      await sbAddReferral(Number(ref[1]), chatId);
+    }
+    await startSession(chatId, from);
+  } else if (command === 'myresult') {
+    const report = (await sbGet(chatId))?.last_report;
+    if (report) await tgSend(chatId, formatReport(report), shareMarkup(chatId, report.level));
+    else await tgSend(chatId, 'ما عندك نتيجة محفوظة. ابدأ بـ /start');
+  } else if (command === 'invite') {
+    const count = await sbCountReferrals(chatId);
+    const countLine = count === null ? '' : `\nدخل من رابطك: ${count}`;
+    await tgSend(chatId, `رابط دعوتك:\n${BOT_URL}?start=ref_${chatId}${countLine}`, shareMarkup(chatId));
+  } else {
+    await tgSend(chatId, HELP_TEXT);
+  }
+}
+
 module.exports = async (req, res) => {
   if (req.method !== 'POST') return res.status(200).send('ok');
 
@@ -248,10 +317,11 @@ module.exports = async (req, res) => {
     return res.status(401).end();
   }
 
+  let chatId;
   try {
     const message = req.body?.message;
     if (!message) return res.status(200).end();
-    const chatId = message.chat.id;
+    chatId = message.chat.id;
 
     const allowed = await checkTelegramRateLimit(chatId);
     if (!allowed) {
@@ -259,18 +329,16 @@ module.exports = async (req, res) => {
       return res.status(200).end();
     }
 
-    if (message.text === '/start') {
-      const session = freshSession(chatId, message.from);
-      await sbUpsert(session);
-      await tgSend(chatId, `${OPENING_QUESTION.ar}\n\n${OPENING_QUESTION.en}`);
+    // الأوامر ما تنحسب إجابات
+    const cmd = /^\/(\w+)(?:@\w+)?(?:\s+(\S+))?/.exec(message.text || '');
+    if (cmd) {
+      await handleCommand(cmd[1].toLowerCase(), cmd[2], chatId, message.from);
       return res.status(200).end();
     }
 
-    let session = await sbGet(chatId);
+    const session = await sbGet(chatId);
     if (!session || session.status !== 'in_progress') {
-      session = freshSession(chatId, message.from);
-      await sbUpsert(session);
-      await tgSend(chatId, `${OPENING_QUESTION.ar}\n\n${OPENING_QUESTION.en}`);
+      await startSession(chatId, message.from);
       return res.status(200).end();
     }
 
@@ -283,6 +351,10 @@ module.exports = async (req, res) => {
       const buf = Buffer.from(await audioRes.arrayBuffer());
       audioPath = await sbUploadVoice(chatId, message.message_id, buf);
       answerText = await transcribeVoice(buf.toString('base64'));
+      if (!answerText) {
+        await tgSend(chatId, 'ما قدرت أسمع الرسالة، سجلها مرة ثانية 🎙️');
+        return res.status(200).end();
+      }
     } else if (message.text) {
       answerText = message.text;
     } else {
@@ -311,29 +383,27 @@ module.exports = async (req, res) => {
     }
     session.last_direction = result.direction;
 
-        if (result.isFinal) {
+    // العدد هو اللي يحدد النهاية، مو رد النموذج
+    if (session.turn_number >= MAX_TURNS) {
       const report = await runAnalyze(session);
+      const previous = session.last_report?.level;
       session.status = 'completed';
       session.pending_question = null;
       await sbUpsert(session);
-      const shareText = encodeURIComponent('قيّمت مستواي بالإنجليزي المحكي بهذا البوت 🎯 جربه انت بعد!');
-      const shareUrl = `https://t.me/share/url?url=https://t.me/Volishbot&text=${shareText}`;
-      await tgSend(chatId, formatReport(report), {
-        inline_keyboard: [
-          [{ text: '🌐 زور الموقع', url: WEBSITE_URL }],
-          [{ text: '🔄 شارك مع صديق', url: shareUrl }]
-        ]
-      });
+      await sbSaveReport(chatId, report);
+      const progress = previous ? `\n\n📈 نتيجتك السابقة: ${previous} ← الحالية: ${report.level}` : '';
+      await tgSend(chatId, formatReport(report) + progress, shareMarkup(chatId, report.level));
     } else {
-
       session.pending_question = result.nextQuestion;
+      const next = `${result.quickReplyAr}\n\nالسؤال ${session.turn_number + 1} من ${MAX_TURNS}\n${result.nextQuestion.ar}\n${result.nextQuestion.en}`;
       await sbUpsert(session);
-      await tgSend(chatId, `${result.quickReplyAr}\n\n${result.nextQuestion.ar}\n${result.nextQuestion.en}`);
+      await tgSend(chatId, next);
     }
 
     return res.status(200).end();
   } catch (err) {
     console.error('telegram-webhook error', err);
+    if (chatId) await tgSend(chatId, ERROR_TEXT).catch(() => {});
     return res.status(200).end();
   }
 };
