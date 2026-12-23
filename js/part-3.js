@@ -87,6 +87,33 @@
   }
   function prevDay(day){ return new Date(Date.parse(day) - 86400e3).toISOString().slice(0,10); }
 
+  function authHeaders(){
+    return getAccessToken().then(function(token){
+      var h = {'Content-Type':'application/json'};
+      if (token) h.Authorization = 'Bearer ' + token;
+      return h;
+    });
+  }
+  function json(r){ if (!r.ok) throw 0; return r.json(); }
+
+  // زر الربط: يطلع رابط عادي بعد ما يجهز (Safari يمنع فتح نافذة بعد الانتظار)
+  function addLink(box, before, headers){
+    if (!headers.Authorization) {
+      box.insertBefore(el('p', 'سجل دخولك عشان تربط عدادك بتيلقرام.', 'font-size:13px'), before);
+      return;
+    }
+    var b = el('button', '🔗 اربط تيلقرام', BTN);
+    b.onclick = function(){
+      b.disabled = true;
+      fetch('/api/link', {method:'POST', headers:headers}).then(json).then(function(d){
+        var a = el('a', 'افتح البوت وأكد الربط', BTN + ';text-align:center;text-decoration:none;box-sizing:border-box');
+        a.href = d.url; a.target = '_blank'; a.rel = 'noopener';
+        b.replaceWith(a);
+      }).catch(function(){ b.disabled = false; b.textContent = 'صار خلل، جرب مرة ثانية'; });
+    };
+    box.insertBefore(b, before);
+  }
+
   function openDaily(){
     if (document.getElementById('dailyBox')) return;
     var wrap = el('div', '', 'position:fixed;inset:0;z-index:500;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px');
@@ -108,31 +135,36 @@
       body.appendChild(el('p', '🔥 أيامك المتتالية: ' + s.streak));
     }
 
-    fetch('/api/daily').then(function(r){ if (!r.ok) throw 0; return r.json(); }).then(function(d){
-      var s = load();
-      if (s.day === d.day) return done(s);
-      body.textContent = '';
-      var q = el('p', d.q); q.dir = 'ltr';
-      body.appendChild(q);
-      var busy = false;
-      d.options.forEach(function(option, i){
-        var b = el('button', option, BTN);
-        b.onclick = function(){
-          if (busy) return;
-          busy = true;
-          fetch('/api/daily', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({day:d.day, choice:i})})
-            .then(function(r){ if (!r.ok) throw 0; return r.json(); })
-            .then(function(a){
-              var next = {
-                day: d.day,
-                streak: s.day === prevDay(d.day) ? s.streak + 1 : 1,
-                message: (a.correct ? '✅ إجابة صحيحة!' : '❌ غلط. الصحيح: ' + a.answer) + '\n' + a.explainAr
-              };
-              try { localStorage.setItem('folshDaily', JSON.stringify(next)); } catch(e) {}
-              done(next);
-            }).catch(fail);
-        };
-        body.appendChild(b);
+    authHeaders().then(function(headers){
+      return fetch('/api/daily', {headers:headers}).then(json).then(function(d){
+        if (!d.linked) addLink(box, close, headers);
+        var s = d.linked ? {} : load();
+        if (d.linked && d.done) return done(d);
+        if (s.day === d.day) return done(s);
+        body.textContent = '';
+        var q = el('p', d.q); q.dir = 'ltr';
+        body.appendChild(q);
+        var busy = false;
+        d.options.forEach(function(option, i){
+          var b = el('button', option, BTN);
+          b.onclick = function(){
+            if (busy) return;
+            busy = true;
+            fetch('/api/daily', {method:'POST', headers:headers, body: JSON.stringify({day:d.day, choice:i})})
+              .then(json)
+              .then(function(a){
+                if (a.linked) return done(a);
+                var next = {
+                  day: d.day,
+                  streak: s.day === prevDay(d.day) ? s.streak + 1 : 1,
+                  message: (a.correct ? '✅ إجابة صحيحة!' : '❌ غلط. الصحيح: ' + a.answer) + '\n' + a.explainAr
+                };
+                try { localStorage.setItem('folshDaily', JSON.stringify(next)); } catch(e) {}
+                done(next);
+              }).catch(fail);
+          };
+          body.appendChild(b);
+        });
       });
     }).catch(fail);
   }
