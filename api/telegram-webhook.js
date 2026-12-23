@@ -1,5 +1,6 @@
 // api/telegram-webhook.js
 const { callGeminiWithRetry, parseGeminiJson } = require('../lib/geminiCall');
+const { riyadhDay, questionFor, countStreak } = require('../lib/daily');
 
 const LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
 const MAX_TURNS = 9;
@@ -25,7 +26,7 @@ const IELTS_BY_CEFR = { A1: '2.0–3.0', A2: '3.5–4.0', B1: '4.5–5.5', B2: '
 const LEVEL_AR = { A1: 'مبتدئ', A2: 'مبتدئ متقدم', B1: 'متوسط', B2: 'متوسط متقدم', C1: 'متقدم', C2: 'محترف' };
 
 const PRIVACY_NOTE = '🔒 للعلم: إجاباتك ورسايلك الصوتية تنحفظ عندنا، فلا ترسل معلومات حساسة.';
-const HELP_TEXT = `اختبار من ${MAX_TURNS} أسئلة يقيّم إنجليزيتك. جاوب بنص أو رسالة صوتية.\n\n/start اختبار جديد\n/myresult آخر نتيجة\n/invite رابط دعوتك\n/help المساعدة\n\n${PRIVACY_NOTE}`;
+const HELP_TEXT = `اختبار من ${MAX_TURNS} أسئلة يقيّم إنجليزيتك. جاوب بنص أو رسالة صوتية.\n\n/start اختبار جديد\n/daily تحدي اليوم\n/myresult آخر نتيجة\n/invite رابط دعوتك\n/help المساعدة\n\n${PRIVACY_NOTE}`;
 const ERROR_TEXT = '⚠️ صار خلل من عندنا. أرسل رسالتك مرة ثانية بعد شوي.';
 
 // ---------- Rate limiting (per Telegram chat_id) ----------
@@ -109,6 +110,35 @@ async function sbCountReferrals(chatId) {
   return (await res.json()).length;
 }
 
+// ترجع false لو المستخدم جاوب اليوم من قبل
+async function sbAddDaily(chatId, day, choice, correct) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_daily`, {
+    method: 'POST',
+    headers: sbHeaders({ 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates,return=representation' }),
+    body: JSON.stringify({ chat_id: chatId, day, choice, correct })
+  });
+  if (!res.ok) throw new Error(`sbAddDaily failed ${res.status}`);
+  return (await res.json()).length > 0;
+}
+
+async function sbDailyDays(chatId) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_daily?chat_id=eq.${chatId}&select=day&order=day.desc&limit=1000`, {
+    headers: sbHeaders()
+  });
+  if (!res.ok) throw new Error(`sbDailyDays failed ${res.status}`);
+  return (await res.json()).map(r => r.day);
+}
+
+async function sbSaveFeedback(chatId, messageId, level, accurate) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_feedback`, {
+    method: 'POST',
+    headers: sbHeaders({ 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates' }),
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId, level, accurate })
+  });
+  if (!res.ok) console.error('sbSaveFeedback failed', res.status);
+  return res.ok;
+}
+
 async function sbUploadVoice(chatId, messageId, buffer) {
   const path = `${chatId}/${messageId}.ogg`;
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${VOICE_BUCKET}/${path}`, {
@@ -120,14 +150,18 @@ async function sbUploadVoice(chatId, messageId, buffer) {
 }
 
 // ---------- Telegram API ----------
-async function tgSend(chatId, text, replyMarkup) {
-  const body = { chat_id: chatId, text };
-  if (replyMarkup) body.reply_markup = replyMarkup;
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+async function tgCall(method, body) {
+  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   });
+}
+
+async function tgSend(chatId, text, replyMarkup) {
+  const body = { chat_id: chatId, text };
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  await tgCall('sendMessage', body);
 }
 
 async function tgGetFileUrl(fileId) {
@@ -137,17 +171,63 @@ async function tgGetFileUrl(fileId) {
 }
 
 // ---------- المشاركة ----------
-function shareMarkup(chatId, level) {
+function shareMarkup(chatId, level, askFeedback) {
   const link = `${BOT_URL}?start=ref_${chatId}`;
   const text = level
     ? `طلع مستواي بالإنجليزي ${level} 🎯 تقدر تغلبني؟`
     : 'قيّم مستواك بالإنجليزي بهذا البوت 🎯';
-  return {
-    inline_keyboard: [
-      [{ text: '🌐 زور الموقع', url: WEBSITE_URL }],
-      [{ text: '🔄 تحدَّ صديقك', url: `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}` }]
-    ]
-  };
+  const rows = [
+    [{ text: '🌐 زور الموقع', url: WEBSITE_URL }],
+    [{ text: '🔄 تحدَّ صديقك', url: `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}` }]
+  ];
+  if (askFeedback) {
+    rows.unshift([
+      { text: 'التقييم دقيق 👍🏻', callback_data: `fb:1:${level}` },
+      { text: 'مو دقيق 👎🏻', callback_data: `fb:0:${level}` }
+    ]);
+  }
+  return { inline_keyboard: rows };
+}
+
+// ---------- تحدي اليوم ----------
+async function sendDaily(chatId) {
+  const day = riyadhDay();
+  const { q, options } = questionFor(day);
+  await tgSend(chatId, `🔥 تحدي اليوم\n\n${q}`, {
+    inline_keyboard: options.map((o, i) => [{ text: o, callback_data: `dq:${day}:${i}` }])
+  });
+}
+
+async function handleCallback(cb) {
+  const chatId = cb.message?.chat?.id;
+  // لازم نرد على الضغطة عشان يوقف مؤشر التحميل
+  const ack = (text) => tgCall('answerCallbackQuery', { callback_query_id: cb.id, text });
+  if (!chatId) return ack();
+  if (!(await checkTelegramRateLimit(chatId))) return ack('⏳ خذ نفس وجرب بعد شوي.');
+
+  const [kind, a, b] = (cb.data || '').split(':');
+
+  if (kind === 'fb' && LEVELS.includes(b)) {
+    const saved = await sbSaveFeedback(chatId, cb.message.message_id, b, a === '1');
+    if (!saved) return ack('ما انحفظ تقييمك، جرب بعد شوي.');
+    await tgCall('editMessageReplyMarkup', { chat_id: chatId, message_id: cb.message.message_id, reply_markup: shareMarkup(chatId, b) });
+    return ack('شكرًا على رأيك!');
+  }
+
+  if (kind === 'dq') {
+    if (a !== riyadhDay()) return ack('هذا تحدي يوم سابق. أرسل /daily');
+    const { options, answer, explainAr } = questionFor(a);
+    const choice = Number(b);
+    if (!options[choice]) return ack();
+    const correct = choice === answer;
+    if (!(await sbAddDaily(chatId, a, choice, correct))) return ack('جاوبت تحدي اليوم، ارجع بكرة 👋');
+    await ack();
+    const streak = countStreak(await sbDailyDays(chatId));
+    const head = correct ? '✅ إجابة صحيحة!' : `❌ غلط. الصحيح: ${options[answer]}`;
+    return tgSend(chatId, `${head}\n${explainAr}\n\n🔥 أيامك المتتالية: ${streak}\nارجع بكرة لسؤال جديد.`);
+  }
+
+  return ack();
 }
 
 // ---------- تحويل الصوت لنص عبر Gemini ----------
@@ -277,7 +357,7 @@ function formatReport(r) {
   const cats = r.categoryScores.map(c => `• ${c.name_ar}: ${c.score}/100 — ${c.note_ar}`).join('\n');
   const fixes = (r.corrections || []).slice(0, 3).map(c => `❌ ${c.original}\n✅ ${c.corrected}`).join('\n\n');
   const fixesBlock = fixes ? `\n\n✏️ من إجاباتك:\n${fixes}` : '';
-  return `🎯 النتيجة: ${r.level} (${r.levelName_ar})\n📊 تقدير IELTS: ${r.ieltsEstimate}\n\n${r.summary_ar}\n\n${cats}\n\n✅ نقاط القوة:\n${r.strengths_ar.map(s => '• ' + s).join('\n')}\n\n📌 تحتاج تحسين:\n${r.weaknesses_ar.map(s => '• ' + s).join('\n')}${fixesBlock}\n\n💡 التوصية: ${r.recommendation_ar}\n\nابدأ جلسة جديدة بأي وقت بـ /start`;
+  return `🎯 النتيجة: ${r.level} (${r.levelName_ar})\n📊 تقدير IELTS: ${r.ieltsEstimate}\n\n${r.summary_ar}\n\n${cats}\n\n✅ نقاط القوة:\n${r.strengths_ar.map(s => '• ' + s).join('\n')}\n\n📌 تحتاج تحسين:\n${r.weaknesses_ar.map(s => '• ' + s).join('\n')}${fixesBlock}\n\n💡 التوصية: ${r.recommendation_ar}\n\n🔥 جرب تحدي اليوم /daily\nابدأ جلسة جديدة بأي وقت بـ /start`;
 }
 
 function freshSession(chatId, from) {
@@ -302,6 +382,8 @@ async function handleCommand(command, payload, chatId, from) {
       await sbAddReferral(Number(ref[1]), chatId);
     }
     await startSession(chatId, from);
+  } else if (command === 'daily') {
+    await sendDaily(chatId);
   } else if (command === 'myresult') {
     const report = (await sbGet(chatId))?.last_report;
     if (report) await tgSend(chatId, formatReport(report), shareMarkup(chatId, report.level));
@@ -324,6 +406,12 @@ module.exports = async (req, res) => {
 
   let chatId;
   try {
+    if (req.body?.callback_query) {
+      chatId = req.body.callback_query.message?.chat?.id;
+      await handleCallback(req.body.callback_query);
+      return res.status(200).end();
+    }
+
     const message = req.body?.message;
     if (!message) return res.status(200).end();
     chatId = message.chat.id;
@@ -397,7 +485,7 @@ module.exports = async (req, res) => {
       await sbUpsert(session);
       await sbSaveReport(chatId, report);
       const progress = previous ? `\n\n📈 نتيجتك السابقة: ${previous} ← الحالية: ${report.level}` : '';
-      await tgSend(chatId, formatReport(report) + progress, shareMarkup(chatId, report.level));
+      await tgSend(chatId, formatReport(report) + progress, shareMarkup(chatId, report.level, true));
     } else {
       session.pending_question = result.nextQuestion;
       const next = `${result.quickReplyAr}\n\nالسؤال ${session.turn_number + 1} من ${MAX_TURNS}\n${result.nextQuestion.ar}\n${result.nextQuestion.en}`;
