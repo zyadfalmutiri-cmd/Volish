@@ -1,0 +1,18 @@
+name: split-index
+on:
+  push:
+    branches: [split-index]
+permissions:
+  contents: write
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/split_index.py
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html styles.css js
+          git commit -m "Split index.html and add bot button"
+          git push
