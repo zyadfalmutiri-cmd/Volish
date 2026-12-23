@@ -483,6 +483,8 @@ module.exports = async (req, res) => {
 
   let chatId;
   try {
+    if (await require('../lib/accountLink').handleTelegramLink(req.body)) return res.status(200).end();
+
     if (req.body?.callback_query) {
       chatId = req.body.callback_query.message?.chat?.id;
       await handleCallback(req.body.callback_query);
