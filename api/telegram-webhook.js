@@ -22,11 +22,30 @@ const OPENING_QUESTION = {
   topicCategory: 'intro_daily_life'
 };
 
+// المواقف الواقعية: التصنيف يبدأ بـ scenario_ عشان يبقى النموذج داخل الموقف
+const SCENARIOS = {
+  interview: {
+    label: '💼 مقابلة وظيفة',
+    en: "Thanks for coming in today. Can you tell me about yourself and why you want this job?",
+    ar: 'أنا اللي بقابلك. عرّف بنفسك وقل لي ليش تبي هالوظيفة.'
+  },
+  airport: {
+    label: '✈️ المطار',
+    en: "Good morning! May I see your passport? Where are you flying today, and why?",
+    ar: 'أنا موظف المطار. وين مسافر اليوم وليش؟'
+  },
+  restaurant: {
+    label: '🍽️ المطعم',
+    en: "Hi, welcome! I'll be your server tonight. What can I get you to start?",
+    ar: 'أنا النادل. وش تبي تطلب بالبداية؟'
+  }
+};
+
 const IELTS_BY_CEFR = { A1: '2.0–3.0', A2: '3.5–4.0', B1: '4.5–5.5', B2: '6.0–6.5', C1: '7.0–8.0', C2: '8.5–9.0' };
 const LEVEL_AR = { A1: 'مبتدئ', A2: 'مبتدئ متقدم', B1: 'متوسط', B2: 'متوسط متقدم', C1: 'متقدم', C2: 'محترف' };
 
 const PRIVACY_NOTE = '🔒 للعلم: إجاباتك ورسايلك الصوتية تنحفظ عندنا، فلا ترسل معلومات حساسة.';
-const HELP_TEXT = `اختبار من ${MAX_TURNS} أسئلة يقيّم إنجليزيتك. جاوب بنص أو رسالة صوتية.\n\n/start اختبار جديد\n/daily تحدي اليوم\n/myresult آخر نتيجة\n/invite رابط دعوتك\n/help المساعدة\n\n${PRIVACY_NOTE}`;
+const HELP_TEXT = `اختبار من ${MAX_TURNS} أسئلة يقيّم إنجليزيتك. جاوب بنص أو رسالة صوتية.\n\n/start اختبار جديد\n/scenario مواقف واقعية\n/daily تحدي اليوم\n/review راجع أخطاءك\n/myresult آخر نتيجة\n/invite رابط دعوتك\n/help المساعدة\n\n${PRIVACY_NOTE}`;
 const ERROR_TEXT = '⚠️ صار خلل من عندنا. أرسل رسالتك مرة ثانية بعد شوي.';
 
 // ---------- Rate limiting (per Telegram chat_id) ----------
@@ -129,6 +148,24 @@ async function sbDailyDays(chatId) {
   return (await res.json()).map(r => r.day);
 }
 
+// أقدم خطأ مر عليه يومين وما انحل بالمراجعة
+async function sbNextMistake(chatId) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_daily?chat_id=eq.${chatId}&correct=is.false&mastered=is.false&day=lte.${riyadhDay(-2)}&select=day&order=day.asc&limit=1`, {
+    headers: sbHeaders()
+  });
+  if (!res.ok) throw new Error(`sbNextMistake failed ${res.status}`);
+  return (await res.json())[0]?.day || null;
+}
+
+async function sbMarkMastered(chatId, day) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_daily?chat_id=eq.${chatId}&day=eq.${day}`, {
+    method: 'PATCH',
+    headers: sbHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ mastered: true })
+  });
+  if (!res.ok) throw new Error(`sbMarkMastered failed ${res.status}`);
+}
+
 async function sbSaveFeedback(chatId, messageId, level, accurate) {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/telegram_feedback`, {
     method: 'POST',
@@ -198,6 +235,15 @@ async function sendDaily(chatId) {
   });
 }
 
+async function sendReview(chatId) {
+  const day = await sbNextMistake(chatId);
+  if (!day) return tgSend(chatId, 'ما عندك أخطاء جاهزة للمراجعة 👌🏻 أخطاء تحدي اليوم تطلع هنا بعد يومين.');
+  const { q, options } = questionFor(day);
+  await tgSend(chatId, `🔁 راجع خطأك\n\n${q}`, {
+    inline_keyboard: options.map((o, i) => [{ text: o, callback_data: `rv:${day}:${i}` }])
+  });
+}
+
 async function handleCallback(cb) {
   const chatId = cb.message?.chat?.id;
   // لازم نرد على الضغطة عشان يوقف مؤشر التحميل
@@ -214,17 +260,32 @@ async function handleCallback(cb) {
     return ack('شكرًا على رأيك!');
   }
 
+  if (kind === 'sc' && Object.hasOwn(SCENARIOS, a)) {
+    await ack();
+    return startSession(chatId, cb.from, a);
+  }
+
   if (kind === 'dq') {
     if (a !== riyadhDay()) return ack('هذا تحدي يوم سابق. أرسل /daily');
     const { options, answer, explainAr } = questionFor(a);
     const choice = Number(b);
     if (!options[choice]) return ack();
     const correct = choice === answer;
-    if (!(await sbAddDaily(chatId, a, choice, correct))) return ack('جاوبت تحدي اليوم، ارجع بكرة 👋');
+    if (!(await sbAddDaily(chatId, a, choice, correct))) return ack('جاوبت تحدي اليوم، ارجع بكرة 👋🏻');
     await ack();
     const streak = countStreak(await sbDailyDays(chatId));
     const head = correct ? '✅ إجابة صحيحة!' : `❌ غلط. الصحيح: ${options[answer]}`;
     return tgSend(chatId, `${head}\n${explainAr}\n\n🔥 أيامك المتتالية: ${streak}\nارجع بكرة لسؤال جديد.`);
+  }
+
+  if (kind === 'rv' && /^\d{4}-\d{2}-\d{2}$/.test(a)) {
+    const { options, answer, explainAr } = questionFor(a);
+    const choice = Number(b);
+    if (!options[choice]) return ack();
+    await ack();
+    if (choice !== answer) return tgSend(chatId, `❌ لسا. الصحيح: ${options[answer]}\n${explainAr}\n\nبيرجع لك هالسؤال في /review`);
+    await sbMarkMastered(chatId, a);
+    return tgSend(chatId, `✅ صح! تعلمتها.\n${explainAr}\n\nكمل بـ /review`);
   }
 
   return ack();
@@ -259,6 +320,10 @@ async function runTurn(session) {
   const isCalibration = session.turn_number <= 2;
   const isLastTurn = session.turn_number >= MAX_TURNS;
   const approxLevel = LEVELS[Math.max(0, Math.min(5, session.current_level_index))];
+  const category = session.history[0]?.topicCategory || '';
+  const scenarioRule = category.startsWith('scenario_')
+    ? `\n- ROLE-PLAY: this is a "${category.slice(9)}" situation. Stay in character as the other person, keep every question inside this situation (ignore the topic variety rule), and set topicCategory to "${category}".`
+    : '';
 
   const transcript = session.history.map((h, i) =>
     `Turn ${i + 1} [${h.type}${h.topicCategory ? '/' + h.topicCategory : ''}]: ${h.question}\nStudent: ${h.answer}`
@@ -277,7 +342,7 @@ Rules:
 - If approxLevel is A1/A2: keep questions short/concrete, add gentle encouragement in quickReply.
 - If approxLevel is C1/C2: escalate faster, ask genuine follow-ups rooted in the student's actual last answer.
 - Vary topic categories: intro_daily_life, opinion_reasoning, narrative_experience, hypothetical_planning, argumentative_debate (C1+ only).
-- Natural spoken English, not textbook-formal.${calibrationInstructions}
+- Natural spoken English, not textbook-formal.${calibrationInstructions}${scenarioRule}
 ${isLastTurn ? '- This is the FINAL turn. Set "isFinal": true and "nextQuestion": null.' : '- Set "isFinal": false and provide "nextQuestion".'}
 
 Respond with ONLY valid JSON:
@@ -360,18 +425,20 @@ function formatReport(r) {
   return `🎯 النتيجة: ${r.level} (${r.levelName_ar})\n📊 تقدير IELTS: ${r.ieltsEstimate}\n\n${r.summary_ar}\n\n${cats}\n\n✅ نقاط القوة:\n${r.strengths_ar.map(s => '• ' + s).join('\n')}\n\n📌 تحتاج تحسين:\n${r.weaknesses_ar.map(s => '• ' + s).join('\n')}${fixesBlock}\n\n💡 التوصية: ${r.recommendation_ar}\n\n🔥 جرب تحدي اليوم /daily\nابدأ جلسة جديدة بأي وقت بـ /start`;
 }
 
-function freshSession(chatId, from) {
+function freshSession(chatId, from, opening) {
   return {
-    chat_id: chatId, history: [], pending_question: OPENING_QUESTION,
+    chat_id: chatId, history: [], pending_question: opening,
     current_level_index: 2, turn_number: 0, turn_levels: [],
     last_direction: null, direction_streak: 0, status: 'in_progress',
     username: from?.username || null, first_name: from?.first_name || null, last_name: from?.last_name || null
   };
 }
 
-async function startSession(chatId, from) {
-  await sbUpsert(freshSession(chatId, from));
-  await tgSend(chatId, `السؤال 1 من ${MAX_TURNS}\n${OPENING_QUESTION.ar}\n\n${OPENING_QUESTION.en}\n\n${PRIVACY_NOTE}`);
+async function startSession(chatId, from, scenarioKey) {
+  const s = SCENARIOS[scenarioKey];
+  const opening = s ? { en: s.en, ar: s.ar, type: 'talk', topicCategory: `scenario_${scenarioKey}` } : OPENING_QUESTION;
+  await sbUpsert(freshSession(chatId, from, opening));
+  await tgSend(chatId, `السؤال 1 من ${MAX_TURNS}\n${opening.ar}\n\n${opening.en}\n\n${PRIVACY_NOTE}`);
 }
 
 async function handleCommand(command, payload, chatId, from) {
@@ -382,8 +449,14 @@ async function handleCommand(command, payload, chatId, from) {
       await sbAddReferral(Number(ref[1]), chatId);
     }
     await startSession(chatId, from);
+  } else if (command === 'scenario') {
+    await tgSend(chatId, 'اختر الموقف (يبدأ جلسة جديدة):', {
+      inline_keyboard: Object.entries(SCENARIOS).map(([key, s]) => [{ text: s.label, callback_data: `sc:${key}` }])
+    });
   } else if (command === 'daily') {
     await sendDaily(chatId);
+  } else if (command === 'review') {
+    await sendReview(chatId);
   } else if (command === 'myresult') {
     const report = (await sbGet(chatId))?.last_report;
     if (report) await tgSend(chatId, formatReport(report), shareMarkup(chatId, report.level));
