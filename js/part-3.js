@@ -1,4 +1,3 @@
-
 (function(){
   var LV = /^[ABC][12]$/;
   function banner(text){
@@ -49,4 +48,97 @@
       state.showSignup = true; state.signupDismissed = false; render();
     }
   });
+
+  function el(tag, text, css){
+    var n = document.createElement(tag);
+    if (text) n.textContent = text;
+    if (css) n.style.cssText = css;
+    return n;
+  }
+  var BTN = 'display:block;width:100%;margin-top:10px;padding:12px;border-radius:12px;border:1px solid #26433A;background:#fff;color:#26433A;font:inherit;cursor:pointer';
+
+  // ---------- تقييم دقة النتيجة ----------
+  var rated = null; // آخر نتيجة انقيّمت
+  function addRating(){
+    var share = document.getElementById('shareBtn');
+    var result = typeof state !== 'undefined' && state.result;
+    if (!share || !result || !LV.test(result.level || '') || rated === result || document.getElementById('fbBox')) return;
+    var box = el('div', '', 'text-align:center;margin:12px 0');
+    box.id = 'fbBox';
+    box.appendChild(el('div', 'هل التقييم دقيق؟'));
+    [['👍🏻', true], ['👎🏻', false]].forEach(function(o){
+      var b = el('button', o[0], 'font-size:28px;margin:6px 10px;background:none;border:0;cursor:pointer');
+      b.type = 'button';
+      b.onclick = function(){
+        rated = result;
+        box.textContent = 'شكرًا على رأيك!';
+        fetch('/api/feedback', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({level: result.level, accurate: o[1]})}).catch(function(){});
+      };
+      box.appendChild(b);
+    });
+    share.insertAdjacentElement('afterend', box);
+  }
+  var app = document.getElementById('app');
+  if (app) new MutationObserver(addRating).observe(app, {childList:true, subtree:true});
+
+  // ---------- تحدي اليوم ----------
+  function load(){
+    try { return JSON.parse(localStorage.getItem('folshDaily')) || {}; } catch(e) { return {}; }
+  }
+  function prevDay(day){ return new Date(Date.parse(day) - 86400e3).toISOString().slice(0,10); }
+
+  function openDaily(){
+    if (document.getElementById('dailyBox')) return;
+    var wrap = el('div', '', 'position:fixed;inset:0;z-index:500;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px');
+    wrap.id = 'dailyBox';
+    var box = el('div', '', 'background:#F3E9D7;color:#2A2318;border-radius:18px;padding:20px;width:100%;max-width:380px');
+    var body = el('div', 'لحظة...');
+    var close = el('button', 'إغلاق', BTN);
+    close.onclick = function(){ wrap.remove(); };
+    box.appendChild(el('h3', '🔥 تحدي اليوم'));
+    box.appendChild(body);
+    box.appendChild(close);
+    wrap.appendChild(box);
+    document.body.appendChild(wrap);
+
+    function fail(){ body.textContent = 'صار خلل، جرب بعد شوي.'; }
+    function done(s){
+      body.textContent = '';
+      body.appendChild(el('p', s.message, 'white-space:pre-line'));
+      body.appendChild(el('p', '🔥 أيامك المتتالية: ' + s.streak));
+    }
+
+    fetch('/api/daily').then(function(r){ if (!r.ok) throw 0; return r.json(); }).then(function(d){
+      var s = load();
+      if (s.day === d.day) return done(s);
+      body.textContent = '';
+      var q = el('p', d.q); q.dir = 'ltr';
+      body.appendChild(q);
+      var busy = false;
+      d.options.forEach(function(option, i){
+        var b = el('button', option, BTN);
+        b.onclick = function(){
+          if (busy) return;
+          busy = true;
+          fetch('/api/daily', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({day:d.day, choice:i})})
+            .then(function(r){ if (!r.ok) throw 0; return r.json(); })
+            .then(function(a){
+              var next = {
+                day: d.day,
+                streak: s.day === prevDay(d.day) ? s.streak + 1 : 1,
+                message: (a.correct ? '✅ إجابة صحيحة!' : '❌ غلط. الصحيح: ' + a.answer) + '\n' + a.explainAr
+              };
+              try { localStorage.setItem('folshDaily', JSON.stringify(next)); } catch(e) {}
+              done(next);
+            }).catch(fail);
+        };
+        body.appendChild(b);
+      });
+    }).catch(fail);
+  }
+
+  var daily = el('button', '🔥 تحدي اليوم', 'position:fixed;bottom:16px;left:16px;z-index:300;background:#AE602C;color:#fff;border:0;padding:12px 18px;border-radius:99px;font:inherit;font-size:14px;cursor:pointer');
+  daily.type = 'button';
+  daily.onclick = openDaily;
+  document.body.appendChild(daily);
 })();
