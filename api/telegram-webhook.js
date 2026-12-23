@@ -241,6 +241,8 @@ async function runAnalyze(session) {
 
 Judge across exactly 4 categories: grammar, vocabulary, fluency, listening_comprehension. Text transcript only — never comment on pronunciation.
 
+Also pick up to 3 real mistakes from the student's answers. "original" must quote the student's own words exactly; "corrected" is the natural English version. If there are no clear mistakes, return an empty array. Ignore punctuation and capitalization.
+
 Respond with ONLY valid JSON:
 {
   "summary_ar": "2-3 sentence overall summary in Arabic",
@@ -252,6 +254,7 @@ Respond with ONLY valid JSON:
   ],
   "strengths_ar": ["up to 3, Arabic"],
   "weaknesses_ar": ["up to 3, Arabic"],
+  "corrections": [{"original": "...", "corrected": "..."}],
   "recommendation_ar": "1-2 sentence practical recommendation in Arabic"
 }`;
 
@@ -260,7 +263,7 @@ Respond with ONLY valid JSON:
     model: GEMINI_MODEL,
     systemPrompt,
     userText: 'Full interview transcript:\n\n' + transcript,
-    generationConfig: { maxOutputTokens: 2000, responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'low' } }
+    generationConfig: { maxOutputTokens: 2500, responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'low' } }
   });
   if (!ok) throw new Error('Gemini analyze call failed');
   const parsed = parseGeminiJson(data).parsed;
@@ -272,7 +275,9 @@ Respond with ONLY valid JSON:
 
 function formatReport(r) {
   const cats = r.categoryScores.map(c => `• ${c.name_ar}: ${c.score}/100 — ${c.note_ar}`).join('\n');
-  return `🎯 النتيجة: ${r.level} (${r.levelName_ar})\n📊 تقدير IELTS: ${r.ieltsEstimate}\n\n${r.summary_ar}\n\n${cats}\n\n✅ نقاط القوة:\n${r.strengths_ar.map(s => '• ' + s).join('\n')}\n\n📌 تحتاج تحسين:\n${r.weaknesses_ar.map(s => '• ' + s).join('\n')}\n\n💡 التوصية: ${r.recommendation_ar}\n\nابدأ جلسة جديدة بأي وقت بـ /start`;
+  const fixes = (r.corrections || []).slice(0, 3).map(c => `❌ ${c.original}\n✅ ${c.corrected}`).join('\n\n');
+  const fixesBlock = fixes ? `\n\n✏️ من إجاباتك:\n${fixes}` : '';
+  return `🎯 النتيجة: ${r.level} (${r.levelName_ar})\n📊 تقدير IELTS: ${r.ieltsEstimate}\n\n${r.summary_ar}\n\n${cats}\n\n✅ نقاط القوة:\n${r.strengths_ar.map(s => '• ' + s).join('\n')}\n\n📌 تحتاج تحسين:\n${r.weaknesses_ar.map(s => '• ' + s).join('\n')}${fixesBlock}\n\n💡 التوصية: ${r.recommendation_ar}\n\nابدأ جلسة جديدة بأي وقت بـ /start`;
 }
 
 function freshSession(chatId, from) {
