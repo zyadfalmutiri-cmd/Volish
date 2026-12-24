@@ -14,8 +14,8 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           B=https://download.blender.org/demo/movies
           curl -fL --retry 3 -o /tmp/t.mov $B/ToS/tears_of_steel_720p.mov
-          curl -fL --retry 3 -o /tmp/s.mkv $B/Sintel.2010.720p.mkv
-          mkdir -p clips
+          curl -fL --retry 3 -o /tmp/s.mkv https://download.blender.org/durian/movies/Sintel.2010.720p.mkv
+          mkdir -p clip
           node -e "global.window={};require('./js/clips-data.js');for(const c of window.CLIPS)console.log(c[0],c[1],Math.min(c[2]-c[1],12))" |
           while read f s d; do
             src=/tmp/t.mov; [ $f = s ] && src=/tmp/s.mkv
