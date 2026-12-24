@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>فولش | وش قال؟</title>
+<style>
+body{margin:0;background:#F3E9D7;color:#2A2318;font-family:"IBM Plex Sans Arabic",system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:16px}
+iframe{width:100%;aspect-ratio:16/9;border:0;border-radius:14px;background:#000}
+button{display:block;width:100%;margin-top:10px;padding:13px;border-radius:12px;border:1px solid #26433A;background:#fff;color:#26433A;font:inherit;cursor:pointer}
+.en{direction:ltr}
+.ok{background:#26433A;color:#fff}
+.no{background:#AE602C;color:#fff}
+small{display:block;margin-top:24px;color:#665A45}
+a{color:#26433A}
+</style>
+</head>
+<body>
+<main>
+<a href="/">→ فولش</a>
+<h2>🎬 وش قال؟</h2>
+<p id="count"></p>
+<iframe id="video" title="مقطع" allow="autoplay; encrypted-media" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+<button id="replay" type="button">🔁 أعد المقطع</button>
+<div id="options"></div>
+<p id="note"></p>
+<button id="next" type="button" hidden>التالي</button>
+<small>المقاطع من <a href="https://mango.blender.org">Tears of Steel</a> © Blender Foundation، برخصة <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a></small>
+</main>
+<script>
+// أول خيار هو الصحيح دائمًا، والترتيب ينخلط وقت العرض
+var CLIPS = [
+  {s:22, e:25, o:["You're a jerk, Thom.", "You're at work, Tom.", "Here's a joke, Thom."], n:'jerk: شخص سخيف أو قليل ذوق.'},
+  {s:25, e:31, o:["We have to follow our passions.", "We have to follow our patients.", "We have to borrow our passports."], n:'follow our passions: نلحق شغفنا.'},
+  {s:30, e:35, o:["You're freaked out by my robot hand.", "You're breaking out my robot hand.", "You're afraid to buy my robot hand."], n:'freaked out: مرتاع أو منصدم من شي.'},
+  {s:116, e:120, o:["Shouldn't you be down there?", "Should you be done there?", "Couldn't you be around there?"], n:"Shouldn't you...؟ يعني: مو المفروض إنك...؟"},
+  {s:130, e:134, o:["I heard you guys talking last night.", "I heard you guys walking last night.", "I had you guys talking last night."], n:'heard you talking: سمعتكم تتكلمون.'}
+];
+var i = 0, score = 0;
+function $(id){ return document.getElementById(id); }
+
+function play(){
+  var c = CLIPS[i];
+  $('video').src = 'https://www.youtube-nocookie.com/embed/R6MlUcmOul8?start=' + c.s + '&end=' + c.e + '&rel=0&playsinline=1&cc_load_policy=0';
+}
+
+function show(){
+  var c = CLIPS[i];
+  $('count').textContent = 'المقطع ' + (i + 1) + ' من ' + CLIPS.length + ' · شغّله واختر الجملة اللي سمعتها';
+  $('note').textContent = '';
+  $('next').hidden = true;
+  $('options').textContent = '';
+  play();
+  c.o.map(function(t){ return {t:t, r:Math.random()}; })
+    .sort(function(a,b){ return a.r - b.r; })
+    .forEach(function(x){
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 'en'; b.textContent = x.t;
+      b.onclick = function(){
+        var right = x.t === c.o[0];
+        if (right) score++;
+        Array.prototype.forEach.call($('options').children, function(n){
+          n.disabled = true;
+          if (n.textContent === c.o[0]) n.className = 'en ok';
+        });
+        if (!right) b.className = 'en no';
+        $('note').textContent = (right ? '✅ صح! ' : '❌ غلط. ') + c.n;
+        $('next').hidden = false;
+        $('next').textContent = i + 1 < CLIPS.length ? 'التالي' : 'النتيجة';
+      };
+      $('options').appendChild(b);
+    });
+}
+
+$('replay').onclick = play;
+$('next').onclick = function(){
+  if (++i < CLIPS.length) return show();
+  $('count').textContent = '';
+  $('video').hidden = $('replay').hidden = $('next').hidden = true;
+  $('options').textContent = '';
+  $('note').textContent = 'جبت ' + score + ' من ' + CLIPS.length + ' 🎯';
+  var again = document.createElement('button');
+  again.textContent = 'العب مرة ثانية';
+  again.onclick = function(){ location.reload(); };
+  $('options').appendChild(again);
+};
+show();
+</script>
+</body>
+</html>
