@@ -12,10 +12,19 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          B=https://download.blender.org/demo/movies
-          curl -fL --retry 3 -o /tmp/t.mov $B/ToS/tears_of_steel_720p.mov
-          curl -fL --retry 3 -o /tmp/s.mkv https://download.blender.org/durian/movies/Sintel.2010.720p.mkv
-          mkdir -p clip
+          UA="folsh-clips/1.0 (https://volish.vercel.app)"
+          curl -fL --retry 3 -o /tmp/t.mov https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov
+          ok=0
+          for u in \
+            https://upload.wikimedia.org/wikipedia/commons/transcoded/f/f1/Sintel_movie_4K.webm/Sintel_movie_4K.webm.720p.vp9.webm \
+            https://mirrors.aliyun.com/blender/demo/movies/Sintel.2010.720p.mkv \
+            https://ftp.halifax.rwth-aachen.de/blender/demo/movies/Sintel.2010.720p.mkv \
+            https://ftp.nluug.nl/pub/graphics/blender/demo/movies/Sintel.2010.720p.mkv
+          do
+            curl -fL -A "$UA" -o /tmp/s.mkv "$u" && { ok=1; break; }
+          done
+          [ $ok = 1 ]
+          mkdir -p clips
           node -e "global.window={};require('./js/clips-data.js');for(const c of window.CLIPS)console.log(c[0],c[1],Math.min(c[2]-c[1],12))" |
           while read f s d; do
             src=/tmp/t.mov; [ $f = s ] && src=/tmp/s.mkv
