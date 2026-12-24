@@ -1,0 +1,27 @@
+name: cut-clips
+on:
+  push:
+    branches: [clips-quiz, main]
+    paths: ['js/clips-data.js', '.github/workflows/clips.yml']
+permissions:
+  contents: write
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          B=https://download.blender.org/demo/movies
+          curl -fL --retry 3 -o /tmp/t.mov $B/ToS/tears_of_steel_720p.mov
+          curl -fL --retry 3 -o /tmp/s.mkv $B/Sintel.2010.720p.mkv
+          mkdir -p clips
+          node -e "global.window={};require('./js/clips-data.js');for(const c of window.CLIPS)console.log(c[0],c[1],Math.min(c[2]-c[1],12))" |
+          while read f s d; do
+            src=/tmp/t.mov; [ $f = s ] && src=/tmp/s.mkv
+            ffmpeg -nostdin -loglevel error -y -ss $s -i $src -t $d -map 0:v:0 -map 0:a:0 -sn -vf scale=640:-2 -c:v libx264 -pix_fmt yuv420p -crf 26 -c:a aac -ac 2 -movflags +faststart clips/$f$s.mp4
+          done
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add clips
+          git diff --cached --quiet || (git commit -m "cut clips" && git push)
