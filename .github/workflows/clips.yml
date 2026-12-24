@@ -1,0 +1,36 @@
+name: cut-clips
+on:
+  push:
+    branches: [clips-quiz, main]
+    paths: ['js/clips-data.js', '.github/workflows/clips.yml']
+permissions:
+  contents: write
+jobs:
+  cut:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          UA="folsh-clips/1.0 (https://volish.vercel.app)"
+          curl -fL --retry 3 -o /tmp/t.mov https://download.blender.org/demo/movies/ToS/tears_of_steel_720p.mov
+          ok=0
+          for u in \
+            https://upload.wikimedia.org/wikipedia/commons/transcoded/f/f1/Sintel_movie_4K.webm/Sintel_movie_4K.webm.720p.vp9.webm \
+            https://mirrors.aliyun.com/blender/demo/movies/Sintel.2010.720p.mkv \
+            https://ftp.halifax.rwth-aachen.de/blender/demo/movies/Sintel.2010.720p.mkv \
+            https://ftp.nluug.nl/pub/graphics/blender/demo/movies/Sintel.2010.720p.mkv
+          do
+            curl -fL -A "$UA" -o /tmp/s.mkv "$u" && { ok=1; break; }
+          done
+          [ $ok = 1 ]
+          mkdir -p clips
+          node -e "global.window={};require('./js/clips-data.js');for(const c of window.CLIPS)console.log(c[0],c[1],Math.min(c[2]-c[1],12))" |
+          while read f s d; do
+            src=/tmp/t.mov; [ $f = s ] && src=/tmp/s.mkv
+            ffmpeg -nostdin -loglevel error -y -ss $s -i $src -t $d -map 0:v:0 -map 0:a:0 -sn -vf scale=640:-2 -c:v libx264 -pix_fmt yuv420p -crf 26 -c:a aac -ac 2 -movflags +faststart clips/$f$s.mp4
+          done
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add clips
+          git diff --cached --quiet || (git commit -m "cut clips" && git push)
